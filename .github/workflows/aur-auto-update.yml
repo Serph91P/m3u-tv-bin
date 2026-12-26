@@ -181,6 +181,8 @@ jobs:
 
       - name: Run update script as unprivileged user
         id: update
+        env:
+          AUR_RELEASE_TOKEN: ${{ github.token }}
         run: |
           runuser -u aurbuild --preserve-environment -- bash -lc '
             cd "$GITHUB_WORKSPACE"
