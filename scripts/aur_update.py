@@ -9,9 +9,14 @@ import os
 import re
 import shlex
 import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from hashlib import sha256
+from http.client import IncompleteRead
 from pathlib import Path
+from typing import BinaryIO, Callable, TypeVar
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -102,10 +107,40 @@ def _write_text(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+T = TypeVar('T')
+
+
+def _download(request: Request, timeout: int, read: Callable[[BinaryIO], T], label: str) -> T:
+    for delay in (2, 4, 0):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return read(response)
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+            reason = type(exc).__name__
+            if isinstance(exc, HTTPError):
+                reason = f'HTTP {exc.code}'
+                exc.close()
+                if exc.code not in (408, 429, 500, 502, 503, 504):
+                    delay = 0
+                elif exc.headers.get('Retry-After'):
+                    retry_after = exc.headers['Retry-After']
+                    if not retry_after.isdecimal() or int(retry_after) > 60:
+                        delay = 0
+                    elif delay:
+                        delay = max(delay, int(retry_after))
+            if not delay:
+                raise RuntimeError(f'{label} failed: {reason}') from exc
+            print(f'{label} failed: {reason}; retrying in {delay}s', file=sys.stderr)
+            time.sleep(delay)
+    raise AssertionError('unreachable')
+
+
 def _fetch_json(url: str, timeout: int) -> dict[str, object] | list[dict[str, object]]:
     request = Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"}, method="GET")
-    with urlopen(request, timeout=timeout) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    token = os.environ.pop('AUR_RELEASE_TOKEN', None)
+    if token and url == DEFAULT_RELEASE_API_URL:
+        request.add_unredirected_header('Authorization', f'Bearer {token}')
+    payload = _download(request, timeout, json.load, 'Release API')
     if isinstance(payload, dict):
         return payload
     if isinstance(payload, list) and all(isinstance(release, dict) for release in payload):
@@ -114,15 +149,17 @@ def _fetch_json(url: str, timeout: int) -> dict[str, object] | list[dict[str, ob
 
 
 def _hash_streamed(url: str, timeout: int) -> str:
-    h = sha256()
-    request = Request(url, headers={"User-Agent": UA}, method="GET")
-    with urlopen(request, timeout=timeout) as response:
+    def checksum(response: BinaryIO) -> str:
+        h = sha256()
         while True:
             chunk = response.read(1024 * 1024)
             if not chunk:
                 break
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+
+    request = Request(url, headers={"User-Agent": UA}, method="GET")
+    return _download(request, timeout, checksum, 'Linux archive')
 
 
 def _release_assets(payload: dict[str, object]) -> list[dict[str, object]]:
@@ -372,6 +409,7 @@ def main() -> int:
         result = run(args)
     except Exception as e:
         if args.json:
+            print(f'Update failed: {e}' if isinstance(e, RuntimeError) else f'Update failed: {type(e).__name__}', file=sys.stderr)
             print(json.dumps({"error": str(e)}, ensure_ascii=False))
         else:
             print(f"error: {e}")

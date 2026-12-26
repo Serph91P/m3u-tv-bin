@@ -5,7 +5,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from email.message import Message
+from io import BytesIO, StringIO
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
@@ -442,6 +446,46 @@ class WorkflowTests(unittest.TestCase):
             publish_condition.group(1),
             "${{ env.PUSH_TO_AUR == 'true' }}",
         )
+
+
+class UpstreamRequestTests(unittest.TestCase):
+    @patch('time.sleep')
+    @patch.object(aur_update, 'urlopen')
+    def test_transient_errors_restart_download_without_reusing_partial_hash(self, fetch, sleep):
+        partial = BytesIO(b'partial')
+        partial.read = unittest.mock.Mock(side_effect=[b'partial', TimeoutError()])
+        fetch.side_effect = [HTTPError('url', 503, 'unavailable', Message(), None), partial, BytesIO(b'abc')]
+        digest = aur_update._hash_streamed('https://example.org/archive', 30)
+        self.assertEqual(digest, aur_update.sha256(b'abc').hexdigest())
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch('time.sleep')
+    @patch.object(aur_update, 'urlopen')
+    def test_retry_limit_and_visible_failure_in_json_mode(self, fetch, sleep):
+        for status, attempts in [(502, 3), (404, 1)]:
+            fetch.reset_mock()
+            fetch.side_effect = HTTPError('url', status, 'failure', Message(), None)
+            with (
+                patch.object(sys, 'argv', ['update', '--json']),
+                patch('sys.stderr', new_callable=StringIO) as err,
+                patch('sys.stdout', new_callable=StringIO),
+            ):
+                self.assertEqual(aur_update.main(), 1)
+            self.assertEqual(fetch.call_count, attempts)
+            self.assertIn(str(status), err.getvalue())
+
+    @patch.object(aur_update, 'urlopen')
+    def test_only_default_release_request_gets_non_forwarded_auth(self, fetch):
+        fetch.side_effect = [BytesIO(b'[]'), BytesIO(b'[]'), BytesIO(b'abc')]
+        with patch.dict('os.environ', AUR_RELEASE_TOKEN='test'):
+            aur_update._fetch_json(aur_update.DEFAULT_RELEASE_API_URL, 30)
+            aur_update._fetch_json('https://example.org/releases', 30)
+            aur_update._hash_streamed('https://example.org/archive', 30)
+        default, custom, archive = [call.args[0] for call in fetch.call_args_list]
+        self.assertEqual(default.unredirected_hdrs.get('Authorization'), 'Bearer test')
+        self.assertNotIn('Authorization', default.headers)
+        self.assertFalse(custom.has_header('Authorization'))
+        self.assertFalse(archive.has_header('Authorization'))
 
 
 class UpdateParsingTests(unittest.TestCase):
